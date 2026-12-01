@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -19,7 +20,7 @@ class LocalOAuthError(Exception):
     """Raised when local Salesforce OAuth authentication fails."""
 
 
-def validate_local_oauth_config(local_oauth):
+def validate_local_oauth_config(local_oauth, base_url=None):
     if not isinstance(local_oauth, dict):
         raise LocalOAuthError('local_oauth must be an object')
 
@@ -33,6 +34,30 @@ def validate_local_oauth_config(local_oauth):
     if not isinstance(is_sandbox, bool):
         raise LocalOAuthError('local_oauth.is_sandbox must be a boolean')
 
+    if base_url is not None:
+        if not isinstance(base_url, str) or any(
+                character.isspace() or ord(character) < 32
+                for character in base_url):
+            raise LocalOAuthError('base_url must be an HTTPS origin')
+        try:
+            parsed = urlsplit(base_url)
+            valid = (
+                parsed.scheme == 'https'
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and parsed.password is None
+                and parsed.port in (None, 443)
+                and parsed.path in ('', '/')
+                and not parsed.query
+                and not parsed.fragment
+                and '?' not in base_url
+                and '#' not in base_url
+                and '\\' not in base_url)
+        except ValueError:
+            valid = False
+        if not valid:
+            raise LocalOAuthError('base_url must be an HTTPS origin')
+
     log_path = local_oauth.get(
         'refresh_token_log_path',
         DEFAULT_REFRESH_TOKEN_LOG_PATH)
@@ -44,12 +69,17 @@ def validate_local_oauth_config(local_oauth):
 class LocalOAuthClient:
     """Exchanges a local refresh token and preserves rotated replacements."""
 
-    def __init__(self, local_oauth, session=None):
-        validate_local_oauth_config(local_oauth)
+    def __init__(self, local_oauth, session=None, base_url=None):
+        validate_local_oauth_config(local_oauth, base_url)
         self.client_id = local_oauth['client_id']
         self.client_secret = local_oauth['client_secret']
         self.refresh_token = local_oauth['refresh_token']
         self.is_sandbox = local_oauth.get('is_sandbox', False)
+        self.base_url = (
+            base_url.rstrip('/') if base_url is not None else
+            'https://test.salesforce.com' if self.is_sandbox else
+            'https://login.salesforce.com')
+        self.instance_url = self.base_url
         self.refresh_token_log_path = Path(local_oauth.get(
             'refresh_token_log_path',
             DEFAULT_REFRESH_TOKEN_LOG_PATH))
@@ -58,8 +88,7 @@ class LocalOAuthClient:
 
     @property
     def token_url(self):
-        domain = 'test.salesforce.com' if self.is_sandbox else 'login.salesforce.com'
-        return 'https://{}/services/oauth2/token'.format(domain)
+        return '{}/services/oauth2/token'.format(self.base_url)
 
     def fetch_credentials(self, reason):
         if reason not in LOCAL_OAUTH_REASONS:
@@ -94,13 +123,18 @@ class LocalOAuthClient:
                 'Local OAuth token endpoint returned invalid JSON') from exc
 
         access_token = payload.get('access_token')
-        instance_url = payload.get('instance_url')
+        instance_url = (
+            payload.get('instance_url')
+            or payload.get('service_url')
+            or self.instance_url)
         if not isinstance(access_token, str) or not access_token.strip():
             raise LocalOAuthError(
                 'Local OAuth response missing access_token')
         if not isinstance(instance_url, str) or not instance_url.strip():
             raise LocalOAuthError(
-                'Local OAuth response missing instance_url')
+                'Local OAuth response missing instance_url or service_url')
+
+        self.instance_url = instance_url
 
         returned_refresh_token = payload.get('refresh_token')
         has_new_refresh_token = (

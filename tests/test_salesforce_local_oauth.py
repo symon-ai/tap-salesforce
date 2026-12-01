@@ -76,8 +76,59 @@ class LocalOAuthConfigTests(unittest.TestCase):
                 'tokens.jsonl',
                 is_sandbox='true'))
 
+    def test_rejects_unsafe_base_urls_at_config_boundary(self):
+        for base_url in (
+                '', 42, 'http://example.com', 'https://user:secret@example.com',
+                'https://example.com/path', 'https://example.com?secret=value',
+                'https://example.com#fragment', 'https://example.com:invalid',
+                'https://example.com:8443', 'https://example.com\\evil',
+                'https://example.com\n', 'https://example.com?'):
+            with self.subTest(base_url=base_url):
+                config = _tap_config(_local_oauth('tokens.jsonl'))
+                config['base_url'] = base_url
+                with self.assertRaisesRegex(Exception, 'HTTPS origin'):
+                    validate_config(config)
+
 
 class LocalOAuthClientTests(unittest.TestCase):
+    def test_response_routing_and_fallbacks_use_opaque_tokens(self):
+        for is_sandbox, base_url, expected_base in (
+                (False, None, 'https://login.salesforce.com'),
+                (True, None, 'https://test.salesforce.com'),
+                (True, 'https://customer.example.com/',
+                 'https://customer.example.com')):
+            with self.subTest(base_url=base_url, is_sandbox=is_sandbox):
+                with tempfile.TemporaryDirectory() as directory:
+                    session = mock.Mock()
+                    payloads = [
+                        {'access_token': 'opaque-token'},
+                        {'access_token': 'opaque-token',
+                         'service_url': 'https://service.example.com'},
+                        {'access_token': 'opaque-token',
+                         'instance_url': 'https://instance.example.com',
+                         'service_url': 'https://ignored.example.com'},
+                        {'access_token': 'opaque-token'},
+                    ]
+                    session.post.return_value.json.side_effect = payloads
+                    client = LocalOAuthClient(
+                        _local_oauth(Path(directory) / 'tokens.jsonl',
+                                     is_sandbox=is_sandbox),
+                        session=session, base_url=base_url)
+
+                    urls = [
+                        client.fetch_credentials(reason)['instance_url']
+                        for reason in (
+                            'startup', 'periodic', 'invalid_session', 'periodic')
+                    ]
+
+                    self.assertEqual(urls, [
+                        expected_base, 'https://service.example.com',
+                        'https://instance.example.com',
+                        'https://instance.example.com'])
+                    self.assertEqual(
+                        [entry.args[0] for entry in session.post.call_args_list],
+                        [expected_base + '/services/oauth2/token'] * 4)
+
     def test_uses_sandbox_endpoint_and_preserves_request_secrets_in_memory_only(self):
         with tempfile.TemporaryDirectory() as directory:
             response = mock.Mock()
@@ -158,6 +209,29 @@ class LocalOAuthClientTests(unittest.TestCase):
 
 
 class LocalOAuthSalesforceTests(unittest.TestCase):
+    def test_constructor_routes_api_to_local_oauth_response(self):
+        with tempfile.TemporaryDirectory() as directory:
+            salesforce = Salesforce(
+                default_start_date='2020-01-01T00:00:00Z',
+                source_type='object', object_name='Account',
+                auth_mode='local', base_url='https://customer.example.com/',
+                local_oauth=_local_oauth(
+                    Path(directory) / 'tokens.jsonl', is_sandbox=True))
+            with mock.patch.object(salesforce.session, 'post') as post:
+                post.return_value.json.return_value = {
+                    'access_token': 'opaque-token',
+                    'service_url': 'https://api.example.com',
+                }
+                salesforce.login()
+
+            self.assertEqual(post.call_args.args[0],
+                             'https://customer.example.com/services/oauth2/token')
+            self.assertEqual(salesforce.instance_url, 'https://api.example.com')
+            self.assertEqual(
+                salesforce._with_current_instance_url(
+                    'https://customer.example.com/services/data/query?q=Account'),
+                'https://api.example.com/services/data/query?q=Account')
+
     @mock.patch.object(Salesforce, '_login_local')
     def test_existing_refresh_reasons_dispatch_to_local_oauth(self, login_local):
         with tempfile.TemporaryDirectory() as directory:

@@ -216,6 +216,14 @@ command history.
 the gitignored path shown above. Setting it to an empty string is invalid. The
 log file is owner-readable/writable only.
 
+Set the optional top-level `base_url` to an HTTPS origin such as
+`https://customer.my.salesforce.com` to override either OAuth host. A trailing
+slash is accepted; credentials, non-default ports, paths, queries, and fragments
+are not. Local OAuth uses the response's `instance_url`, then `service_url`, for
+API calls. If neither is returned, it retains the last API URL, or uses the
+configured/default OAuth host on startup. Broker authentication continues to use
+the instance URL supplied by the connection service.
+
 When running direct local OAuth:
 
 1. Run discovery or sync with the protected config.
