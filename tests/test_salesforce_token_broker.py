@@ -229,7 +229,8 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             'token_version': 'v1',
         }
 
-        sf = self._broker_salesforce()
+        sf = Salesforce(**_base_salesforce_kwargs(
+            base_url='https://customer.example.com'))
         sf.login()
 
         mock_fetch.assert_called_once_with(

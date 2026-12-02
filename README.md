@@ -164,6 +164,15 @@ The stored Salesforce access token and instance URL are not required in
 }
 ```
 
+For a customer Salesforce domain or OAuth gateway, set optional top-level
+`base_url` to its base URL (for example, `https://salesforce.example.com`).
+`local_oauth.base_url` overrides that value in local mode. Token exchanges use
+`<base_url>/services/oauth2/token`; without it, `is_sandbox` selects
+`https://test.salesforce.com` instead of the default `https://login.salesforce.com`.
+API requests prefer the token response's `instance_url`, then `service_url`,
+and use the configured base URL only when neither is returned. Broker mode
+continues to use the broker's `instanceUrl`, not this setting.
+
 #### Where the local credentials come from
 
 For Salesforce connections, the Connected App client secret is not stored in
@@ -211,8 +220,8 @@ Write decrypted values directly to an owner-only config outside source
 control; never send plaintext credentials to stdout, logs, shell arguments, or
 command history.
 
-`is_sandbox` defaults to `false`; set it to `true` to use
-`test.salesforce.com`. The refresh-token log path is optional and defaults to
+Without a configured base URL, `is_sandbox` defaults to `false`; set it to `true`
+to use `test.salesforce.com`. The refresh-token log path is optional and defaults to
 the gitignored path shown above. Setting it to an empty string is invalid. The
 log file is owner-readable/writable only.
 
