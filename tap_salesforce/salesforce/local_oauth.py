@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -41,6 +42,32 @@ def validate_local_oauth_config(local_oauth):
             'local_oauth.refresh_token_log_path must be a non-empty string')
 
 
+def _normalize_https_url(value, field):
+    message = (
+        '{} must be an absolute HTTPS URL without userinfo, query or fragment'
+        .format(field))
+    if not isinstance(value, str) or not value.strip():
+        raise LocalOAuthError(message)
+    value = value.strip().rstrip('/')
+    try:
+        parsed = urlsplit(value)
+        parsed.port
+        valid = (
+            parsed.scheme == 'https'
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and '?' not in value
+            and '#' not in value
+            and '\\' not in value
+            and not any(character.isspace() for character in value))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise LocalOAuthError(message)
+    return value
+
+
 class LocalOAuthClient:
     """Exchanges a local refresh token and preserves rotated replacements."""
 
@@ -51,8 +78,9 @@ class LocalOAuthClient:
         self.refresh_token = local_oauth['refresh_token']
         self.is_sandbox = local_oauth.get('is_sandbox', False)
         self.base_url = local_oauth.get('base_url') or base_url
-        if self.base_url:
-            self.base_url = self.base_url.rstrip('/')
+        if self.base_url is not None:
+            self.base_url = _normalize_https_url(
+                self.base_url, 'local OAuth base_url')
         self.refresh_token_log_path = Path(local_oauth.get(
             'refresh_token_log_path',
             DEFAULT_REFRESH_TOKEN_LOG_PATH))
@@ -81,7 +109,11 @@ class LocalOAuthClient:
                     'client_secret': self.client_secret,
                     'refresh_token': self.refresh_token,
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
+            if response.status_code in range(300, 400):
+                raise requests.HTTPError(
+                    'Local OAuth token endpoint redirected', response=response)
             response.raise_for_status()
         except requests.RequestException as exc:
             LOGGER.error(
@@ -109,6 +141,8 @@ class LocalOAuthClient:
         if not isinstance(instance_url, str) or not instance_url.strip():
             raise LocalOAuthError(
                 'Local OAuth response missing instance_url')
+        instance_url = _normalize_https_url(
+            instance_url, 'Local OAuth response instance_url/service_url')
 
         returned_refresh_token = payload.get('refresh_token')
         has_new_refresh_token = (

@@ -221,6 +221,57 @@ class SalesforceBrokerModeTests(unittest.TestCase):
     def _broker_salesforce(self):
         return Salesforce(**_base_salesforce_kwargs())
 
+    def test_real_broker_parser_rebases_periodic_and_invalid_session_routes(self):
+        for initial, periodic, recovered in (
+                ('https://one.example.com', 'https://two.example.com/proxy',
+                 'https://three.example.com/next'),
+                ('https://one.example.com/old', 'https://two.example.com/new',
+                 'https://three.example.com'),
+                ('https://one.example.com/old', 'https://two.example.com',
+                 'https://three.example.com')):
+            with self.subTest(initial=initial, periodic=periodic):
+                sf = self._broker_salesforce()
+                token_responses = []
+                for version, instance in enumerate((initial, periodic, recovered)):
+                    response = requests.Response()
+                    response.status_code = 200
+                    response._content = json.dumps({
+                        'accessToken': 'opaque-{}'.format(version),
+                        'instanceUrl': instance,
+                        'tokenVersion': str(version),
+                    }).encode()
+                    token_responses.append(response)
+                success = requests.Response()
+                success.status_code = 200
+                expired = requests.Response()
+                expired.status_code = 401
+                with mock.patch.object(
+                        sf.session, 'post', side_effect=token_responses) as post:
+                    with mock.patch.object(
+                            sf.session, 'get',
+                            side_effect=[success, expired, success]) as get:
+                        sf.login()
+                        sf._last_broker_check_at -= (
+                            sf.refresh_check_after_seconds + 1)
+                        path = '/services/data/v52.0/queryAll?q=Name%3D%27Test%27'
+                        sf._make_request(
+                            'GET', initial + path,
+                            headers=sf._get_standard_headers())
+                        sf._make_request(
+                            'GET', sf.instance_url + path,
+                            headers=sf._get_standard_headers())
+
+                self.assertEqual(
+                    [request.args[0] for request in get.call_args_list],
+                    [periodic + path, periodic + path, recovered + path])
+                self.assertEqual(
+                    [json.loads(request.kwargs['data'])['reason']
+                     for request in post.call_args_list],
+                    ['startup', 'periodic', 'invalid_session'])
+                self.assertEqual(
+                    get.call_args.kwargs['headers']['Authorization'],
+                    'Bearer opaque-2')
+
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_startup_login_uses_broker(self, mock_fetch):
         mock_fetch.return_value = {
