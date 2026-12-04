@@ -1,4 +1,5 @@
 import json
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +18,7 @@ from tap_salesforce.salesforce.local_oauth import (
 def _local_oauth(log_path, **overrides):
     config = {
         'client_id': 'client-id',
-        'client_secret': 'client-secret',
+        'client_secret': secrets.token_urlsafe(32),
         'refresh_token': 'refresh-token-1',
         'refresh_token_log_path': str(log_path),
     }
@@ -90,8 +91,9 @@ class LocalOAuthClientTests(unittest.TestCase):
             session = mock.Mock()
             session.post.return_value = response
             log_path = Path(directory) / 'tokens.jsonl'
+            local_oauth = _local_oauth(log_path, is_sandbox=True)
             client = LocalOAuthClient(
-                _local_oauth(log_path, is_sandbox=True),
+                local_oauth,
                 session=session,
                 instance_url='https://sandbox.example/')
 
@@ -103,7 +105,7 @@ class LocalOAuthClientTests(unittest.TestCase):
                 data={
                     'grant_type': 'refresh_token',
                     'client_id': 'client-id',
-                    'client_secret': 'client-secret',
+                    'client_secret': local_oauth['client_secret'],
                     'refresh_token': 'refresh-token-1',
                 },
                 timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
