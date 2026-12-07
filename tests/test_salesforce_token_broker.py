@@ -1,4 +1,5 @@
 import json
+import secrets
 import unittest
 from unittest import mock
 
@@ -673,7 +674,7 @@ class ConfigValidationTests(unittest.TestCase):
             'object_name': 'Account',
             'refresh_token': 'legacy-refresh',
             'client_id': 'legacy-client',
-            'client_secret': 'legacy-secret',
+            'client_secret': secrets.token_urlsafe(32),
         }
         with self.assertRaisesRegex(Exception, 'token_broker'):
             validate_config(config)
