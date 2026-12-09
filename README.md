@@ -143,8 +143,15 @@ Before preparing the config:
 5. Create a config outside the repository, restrict it to owner read/write,
    omit `token_broker`, and add:
 
-The stored Salesforce access token and instance URL are not required in
-`local_oauth`; the refresh-token exchange returns fresh values.
+In local mode, set optional `local_oauth.base_url` to the trusted HTTPS origin
+for your Salesforce Connected App (for example, `https://acme.my.salesforce.com`).
+Use a public DNS hostname, with no credentials, path, query, or fragment. A
+trailing slash is allowed. Omit `base_url` to use `https://login.salesforce.com`
+or, when `is_sandbox` is `true`, `https://test.salesforce.com`.
+
+API requests use the token response's `instance_url` or, if absent,
+`service_url`. If neither is present, the first exchange uses the configured or
+default origin and a later refresh keeps the last resolved API origin.
 
 ```json
 {
@@ -154,6 +161,7 @@ The stored Salesforce access token and instance URL are not required in
     "client_secret": "CONNECTED_APP_CLIENT_SECRET",
     "refresh_token": "CURRENT_REFRESH_TOKEN",
     "is_sandbox": false,
+    "base_url": "https://acme.my.salesforce.com",
     "refresh_token_log_path": ".salesforce-oauth/refresh-tokens.jsonl"
   },
   "start_date": "2017-11-02T00:00:00Z",
