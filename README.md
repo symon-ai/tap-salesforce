@@ -211,8 +211,14 @@ Write decrypted values directly to an owner-only config outside source
 control; never send plaintext credentials to stdout, logs, shell arguments, or
 command history.
 
-`is_sandbox` defaults to `false`; set it to `true` to use
-`test.salesforce.com`. The refresh-token log path is optional and defaults to
+Set `local_oauth.base_url` to your Salesforce HTTPS origin (no path) to
+override the OAuth host. If omitted, `is_sandbox` selects
+`test.salesforce.com` (`true`) or `login.salesforce.com` (the default).
+API calls use `instance_url` or, if absent, `service_url` from the exchange.
+If neither is returned, the tap keeps the last API origin, starting with
+the OAuth origin. Broker mode uses the API origin returned by the broker.
+
+The refresh-token log path is optional and defaults to
 the gitignored path shown above. Setting it to an empty string is invalid. The
 log file is owner-readable/writable only.
 

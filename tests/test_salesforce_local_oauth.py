@@ -76,6 +76,13 @@ class LocalOAuthConfigTests(unittest.TestCase):
                 'tokens.jsonl',
                 is_sandbox='true'))
 
+    def test_rejects_unsafe_base_urls(self):
+        for value in ('http://oauth.example', 'https://user@oauth.example',
+                      'https://oauth.example/services', 'https://oauth.example?q=x'):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    LocalOAuthError, 'base_url must be an HTTPS origin'):
+                validate_local_oauth_config(_local_oauth('tokens.jsonl', base_url=value))
+
 
 class LocalOAuthClientTests(unittest.TestCase):
     def test_uses_sandbox_endpoint_and_preserves_request_secrets_in_memory_only(self):
@@ -105,8 +112,36 @@ class LocalOAuthClientTests(unittest.TestCase):
                     'client_secret': 'client-secret',
                     'refresh_token': 'refresh-token-1',
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
             self.assertEqual(log_path.read_text(encoding='utf-8'), '')
+
+    def test_custom_base_and_response_api_origins_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = mock.Mock()
+            session.post.return_value.json.side_effect = [
+                {'access_token': 'opaque-token'},
+                {'access_token': 'opaque-token', 'service_url': 'https://service.example/'},
+                {'access_token': 'opaque-token', 'instance_url': 'https://instance.example',
+                 'service_url': 'https://service.example'},
+                {'access_token': 'opaque-token'},
+            ]
+            client = LocalOAuthClient(
+                _local_oauth(Path(directory) / 'tokens.jsonl', is_sandbox=True,
+                             base_url=' https://oauth.example/ '),
+                session=session)
+
+            origins = [
+                client.fetch_credentials(reason)['instance_url']
+                for reason in ('startup', 'periodic', 'invalid_session', 'periodic')
+            ]
+            self.assertEqual(origins, [
+                'https://oauth.example', 'https://service.example',
+                'https://instance.example', 'https://instance.example',
+            ])
+            for call in session.post.call_args_list:
+                self.assertEqual(call.args[0], 'https://oauth.example/services/oauth2/token')
+                self.assertFalse(call.kwargs['allow_redirects'])
 
     @mock.patch('tap_salesforce.salesforce.local_oauth.LOGGER')
     def test_appends_each_rotated_token_with_timestamp_and_uses_latest_token(
