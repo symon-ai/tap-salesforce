@@ -444,7 +444,7 @@ class Salesforce():
             if headers is not None:
                 headers.update(refreshed_headers)
             headers = refreshed_headers
-            url = self._with_current_instance_url(url)
+        url = self._with_current_instance_url(url)
 
         try:
             if http_method == "GET":
@@ -487,7 +487,7 @@ class Salesforce():
                     headers.update(refreshed_headers)
                 return self._make_request(
                     http_method,
-                    self._with_current_instance_url(url),
+                    url,
                     headers=refreshed_headers,
                     body=body,
                     stream=stream,

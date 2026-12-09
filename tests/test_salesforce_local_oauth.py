@@ -282,6 +282,37 @@ class LocalOAuthSalesforceTests(unittest.TestCase):
             self.assertEqual(
                 get.call_args.kwargs['headers']['Authorization'], 'Bearer opaque-four')
 
+    @mock.patch('backoff._sync.time.sleep')
+    def test_network_retry_keeps_origin_returned_by_periodic_refresh(self, _sleep):
+        with tempfile.TemporaryDirectory() as directory:
+            salesforce = Salesforce(
+                default_start_date='2020-01-01T00:00:00Z',
+                source_type='object',
+                object_name='Account',
+                auth_mode='local',
+                local_oauth=_local_oauth(
+                    Path(directory) / 'tokens.jsonl',
+                    base_url='https://auth.example.com'))
+            startup = mock.Mock(status_code=200)
+            startup.json.return_value = {'access_token': 'first'}
+            refreshed = mock.Mock(status_code=200)
+            refreshed.json.return_value = {
+                'access_token': 'second', 'service_url': 'https://api.example.com'}
+            page = mock.Mock(headers={})
+            page.json.return_value = {'records': [{'Id': 'account'}]}
+            with mock.patch.object(salesforce.session, 'post', side_effect=[startup, refreshed]), \
+                    mock.patch.object(salesforce.session, 'get', side_effect=[
+                        requests.Timeout('transient'), page]) as get:
+                salesforce.login()
+                salesforce._last_broker_check_at -= salesforce.refresh_check_after_seconds
+                self.assertEqual(list(Rest(salesforce)._query_recur(
+                    'SELECT Id FROM Account', {}, '2020-01-01T00:00:00Z')),
+                    [{'Id': 'account'}])
+            self.assertEqual([attempt.args[0] for attempt in get.call_args_list],
+                             ['https://api.example.com/services/data/v52.0/queryAll'] * 2)
+            self.assertEqual([attempt.kwargs['headers']['Authorization']
+                              for attempt in get.call_args_list], ['Bearer second'] * 2)
+
 
 if __name__ == '__main__':
     unittest.main()
