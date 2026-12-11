@@ -88,6 +88,10 @@ tokens authorized by the short-lived TaskAuth token. If `token_broker` is
 present, it always takes precedence over local OAuth configuration. The tap
 can receive the connection's optional top-level `base_url`, but in broker
 mode it uses the broker's returned `instanceUrl` for Salesforce API calls.
+Those calls connect directly to public IP addresses only and verify TLS
+against the original hostname. They do not use environment proxy settings;
+the broker exchange and standalone local OAuth mode keep their normal
+network settings.
 
 ## Running locally
 

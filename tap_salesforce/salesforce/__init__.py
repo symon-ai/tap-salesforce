@@ -14,6 +14,7 @@ from tap_salesforce.salesforce.report_rest import ReportRest
 from tap_salesforce.salesforce.local_oauth import (
     LocalOAuthClient,
     LocalOAuthError)
+from tap_salesforce.salesforce.public_api_session import create_public_api_session
 from tap_salesforce.salesforce.token_broker import (
     TokenBrokerError,
     fetch_broker_credentials)
@@ -241,11 +242,15 @@ class Salesforce():
         self.token = token
         self.token_broker = token_broker or {}
         self.auth_mode = auth_mode or 'broker'
-        self.session = requests.Session()
-        self.local_oauth_client = (
-            LocalOAuthClient(local_oauth, session=self.session, base_url=base_url)
-            if self.auth_mode == 'local'
-            else None)
+        if self.auth_mode == 'local':
+            self.session = requests.Session()
+            self.local_oauth_client = LocalOAuthClient(
+                local_oauth, session=self.session, base_url=base_url)
+            self.broker_session = None
+        else:
+            self.session = create_public_api_session()
+            self.local_oauth_client = None
+            self.broker_session = requests.Session()
         self.access_token = None
         self.instance_url = None
         self.token_version = None
@@ -523,7 +528,7 @@ class Salesforce():
                 reason=reason,
                 task_auth_token=self.token_broker['task_auth_token'],
                 known_token_version=self._get_known_token_version(),
-                session=self.session)
+                session=self.broker_session)
             self._set_session_credentials(
                 credentials['access_token'],
                 credentials['instance_url'],

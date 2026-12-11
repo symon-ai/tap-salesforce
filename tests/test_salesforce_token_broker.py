@@ -1,5 +1,7 @@
 import json
+import socket
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import requests
@@ -11,6 +13,7 @@ from tap_salesforce.salesforce import (
     Salesforce,
 )
 from tap_salesforce.salesforce.exceptions import TapSalesforceException
+from tap_salesforce.salesforce.public_api_session import create_public_api_session
 from tap_salesforce.salesforce.rest import Rest
 from tap_salesforce.salesforce.token_broker import (
     BROKER_MAX_ATTEMPTS,
@@ -253,7 +256,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             reason='startup',
             task_auth_token='task-token',
             known_token_version=None,
-            session=sf.session)
+            session=sf.broker_session)
         self.assertEqual(sf.access_token, 'broker-access')
         self.assertEqual(sf.instance_url,
                          'https://broker-instance.salesforce.com')
@@ -273,7 +276,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             'tokenVersion': 'v1',
         }
         api_response = mock.Mock(headers={})
-        with mock.patch.object(sf.session, 'post', return_value=broker_response) as post, \
+        with mock.patch.object(sf.broker_session, 'post', return_value=broker_response) as post, \
                 mock.patch.object(sf.session, 'get', return_value=api_response) as get:
             sf.login()
             sf.describe()
@@ -282,6 +285,16 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         self.assertEqual(get.call_args.args[0],
                          'https://broker-api.example.test/path/services/data/v52.0/sobjects/Account/describe')
         self.assertEqual(get.call_args.kwargs['headers']['Authorization'], 'Bearer broker-access')
+
+    def test_api_address_guard_does_not_change_broker_exchange_session(self):
+        sf = self._broker_salesforce()
+        self.addCleanup(sf.broker_session.close)
+        self.addCleanup(sf.session.close)
+        self.assertIsNot(sf.session, sf.broker_session)
+        self.assertFalse(sf.session.trust_env)
+        self.assertTrue(sf.broker_session.trust_env)
+        self.assertIs(type(sf.broker_session.get_adapter('https://broker.example')),
+                      requests.adapters.HTTPAdapter)
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_request_skips_periodic_validation_before_interval(self, mock_fetch):
@@ -348,7 +361,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             reason='periodic',
             task_auth_token='task-token',
             known_token_version='v-old',
-            session=sf.session)
+            session=sf.broker_session)
         self.assertEqual(headers['Authorization'], 'Bearer new-access')
         self.assertEqual(
             mock_get.call_args.kwargs['headers']['Authorization'],
@@ -432,7 +445,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             reason='invalid_session',
             task_auth_token='task-token',
             known_token_version='v-old',
-            session=sf.session)
+            session=sf.broker_session)
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_invalid_session_updates_headers_for_later_rest_pages(self, mock_fetch):
@@ -780,6 +793,93 @@ class TokenBrokerResponseTests(unittest.TestCase):
                 'tokenVersion': 'v3',
             })
         self.assertNotIn('secret=hidden', str(ctx.exception))
+
+
+def _address_record(host):
+    family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    address = (host, 443, 0, 0) if family == socket.AF_INET6 else (host, 443)
+    return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', address
+
+
+class PublicApiSessionTests(unittest.TestCase):
+    def test_rejects_nonpublic_literals_and_dns_aliases_without_opening_a_socket(self):
+        for endpoint, resolved in (
+                ('127.0.0.1', '127.0.0.1'),
+                ('[::1]', '::1'),
+                ('customer.example.test', '10.0.0.1'),
+                ('customer.example.test', '169.254.169.254'),
+                ('customer.example.test', '100.64.0.1'),
+                ('customer.example.test', '::ffff:10.0.0.1'),
+                ('customer.example.test', '64:ff9b::a00:1'),
+                ('customer.example.test', 'fec0::1'),
+                ('customer.example.test', '224.0.0.1')):
+            with self.subTest(endpoint=endpoint, resolved=resolved), create_public_api_session() as session:
+                with mock.patch('socket.getaddrinfo', return_value=[_address_record(resolved)]) as resolve, \
+                        mock.patch('socket.socket') as open_socket:
+                    with self.assertRaisesRegex(TapSalesforceException, 'no public IP address'):
+                        session.get('https://' + endpoint + '/api', allow_redirects=False)
+                    self.assertEqual(resolve.call_args.args[0], endpoint.strip('[]'))
+                    resolve.assert_called_once()
+                    open_socket.assert_not_called()
+
+    def test_connects_to_checked_public_address_but_keeps_hostname_for_tls(self):
+        host = 'customer.example.test'
+        public = _address_record('8.8.8.8')
+        private = _address_record('127.0.0.1')
+        with create_public_api_session() as session:
+            url = 'https://' + host + '/api'
+            adapter = session.get_adapter(url)
+            pool = adapter.poolmanager.connection_from_url(url)
+            adapter.cert_verify(pool, url, True, None)
+            connection = pool._new_conn()
+            with mock.patch('socket.getaddrinfo', side_effect=[[private, public], [private]]) as resolve, \
+                    mock.patch('socket.socket') as open_socket, \
+                    mock.patch('urllib3.connection._ssl_wrap_socket_and_match_hostname') as wrap_tls:
+                wrap_tls.return_value = SimpleNamespace(
+                    socket=open_socket.return_value, is_verified=True)
+                connection.connect()
+
+            resolve.assert_called_once()
+            open_socket.assert_called_once_with(*public[:3])
+            open_socket.return_value.connect.assert_called_once_with(public[4])
+            self.assertEqual(wrap_tls.call_args.kwargs['server_hostname'], host)
+            self.assertEqual(wrap_tls.call_args.kwargs['cert_reqs'], 'CERT_REQUIRED')
+            self.assertTrue(connection.is_verified)
+
+    def test_public_failure_does_not_fall_back_to_private_dns_answer(self):
+        public = _address_record('8.8.8.8')
+        private = _address_record('10.0.0.1')
+        with create_public_api_session() as session:
+            with mock.patch('socket.getaddrinfo', return_value=[public, private]), \
+                    mock.patch('socket.socket') as open_socket:
+                sock = open_socket.return_value
+                sock.connect.side_effect = OSError('connection failed')
+                with self.assertRaises(requests.exceptions.ConnectionError):
+                    session.get('https://customer.example.test/api', allow_redirects=False)
+
+            open_socket.assert_called_once()
+            sock.connect.assert_called_once_with(public[4])
+            sock.close.assert_called_once()
+
+    def test_explicit_proxy_cannot_bypass_address_guard(self):
+        with create_public_api_session() as session, mock.patch('socket.getaddrinfo') as resolve:
+            with self.assertRaisesRegex(TapSalesforceException, 'do not support proxies'):
+                session.get(
+                    'https://customer.example.test/api', allow_redirects=False,
+                    proxies={'https': 'https://proxy.example.test'})
+            resolve.assert_not_called()
+
+    def test_api_session_ignores_environment_proxy_but_keeps_ca_bundle(self):
+        with mock.patch.dict('os.environ', {
+                'HTTPS_PROXY': 'https://proxy.example.test',
+                'REQUESTS_CA_BUNDLE': '/custom-ca-bundle.pem',
+        }), create_public_api_session() as session:
+            settings = session.merge_environment_settings(
+                'https://customer.example.test/api', proxies={}, stream=None,
+                verify=None, cert=None)
+
+        self.assertEqual(settings['proxies'], {})
+        self.assertEqual(settings['verify'], '/custom-ca-bundle.pem')
 
 
 if __name__ == '__main__':

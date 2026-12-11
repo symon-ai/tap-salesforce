@@ -279,6 +279,21 @@ class LocalOAuthClientTests(unittest.TestCase):
 
 
 class LocalOAuthSalesforceTests(unittest.TestCase):
+    def test_operator_controlled_local_oauth_keeps_normal_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sf = Salesforce(
+                default_start_date='2020-01-01T00:00:00Z',
+                source_type='object',
+                object_name='Account',
+                auth_mode='local',
+                local_oauth=_local_oauth(
+                    Path(directory) / 'tokens.jsonl', base_url='https://127.0.0.1/sf'))
+            self.addCleanup(sf.session.close)
+            self.assertIs(sf.local_oauth_client.session, sf.session)
+            self.assertTrue(sf.session.trust_env)
+            self.assertIs(type(sf.session.get_adapter('https://127.0.0.1')),
+                          requests.adapters.HTTPAdapter)
+
     def test_main_passes_top_level_base_url_to_local_oauth(self):
         with tempfile.TemporaryDirectory() as directory:
             config = _tap_config(_local_oauth(

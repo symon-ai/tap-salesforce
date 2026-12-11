@@ -10,6 +10,7 @@ classifiers = ["Programming Language :: Python :: 3 :: Only"]
 python = "^3.13.0"
 requests = "^2.33.0"
 singer-python = "6.3.0"
+urllib3 = "^2.7.0"
 xmltodict = "^1.0.0"
 
 [tool.poetry.dev-dependencies]
