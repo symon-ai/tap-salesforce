@@ -220,6 +220,8 @@ Set optional `local_oauth.base_url` to your Salesforce OAuth base URL (for
 example, `https://example.my.salesforce.com`) to override the production or
 sandbox token endpoint. A top-level `base_url` is also accepted when the local
 setting is absent. Overrides must be valid HTTPS URLs; proxy paths are supported.
+Token exchanges do not follow redirects. Configure the final HTTPS OAuth base
+URL directly if your endpoint redirects.
 API calls use the exchange response's `instance_url`, or
 `service_url` when `instance_url` is absent. Broker authentication continues
 to use the instance URL supplied by the broker.

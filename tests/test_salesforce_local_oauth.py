@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import requests
+
 from tap_salesforce import resolve_auth_mode, validate_config
 from tap_salesforce.salesforce import Salesforce
 from tap_salesforce.salesforce.local_oauth import (
@@ -12,6 +14,31 @@ from tap_salesforce.salesforce.local_oauth import (
     LocalOAuthError,
     validate_local_oauth_config,
 )
+
+
+class _RedirectAdapter(requests.adapters.BaseAdapter):
+    def __init__(self, status_code):
+        super().__init__()
+        self.status_code = status_code
+        self.requests = []
+
+    def send(self, request, **kwargs):
+        self.requests.append(request)
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = (
+            self.status_code if request.url.startswith('https://') else 200)
+        response.headers['Location'] = 'http://insecure.example/oauth/token'
+        response._content = json.dumps({
+            'access_token': 'redirect-access-token',
+            'instance_url': 'https://instance.example',
+            'refresh_token': 'redirect-refresh-token',
+        }).encode('utf-8')
+        return response
+
+    def close(self):
+        pass
 
 
 def _local_oauth(log_path, **overrides):
@@ -109,7 +136,8 @@ class LocalOAuthClientTests(unittest.TestCase):
                     'client_secret': 'client-secret',
                     'refresh_token': 'refresh-token-1',
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
             self.assertEqual(log_path.read_text(encoding='utf-8'), '')
 
     def test_custom_url_and_response_routing(self):
@@ -138,6 +166,42 @@ class LocalOAuthClientTests(unittest.TestCase):
                 self.assertEqual(
                     [entry.args[0] for entry in session.post.call_args_list],
                     ['https://custom.example/proxy/services/oauth2/token'] * 2)
+
+    def test_rejects_downgrade_redirects_without_forwarding_credentials(self):
+        for status_code in (307, 308):
+            with self.subTest(status_code=status_code), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    requests.Session() as session:
+                adapter = _RedirectAdapter(status_code)
+                session.trust_env = False
+                session.mount('https://', adapter)
+                session.mount('http://', adapter)
+                log_path = Path(directory) / 'tokens.jsonl'
+                client = LocalOAuthClient(
+                    _local_oauth(log_path, base_url='https://oauth.example'),
+                    session=session)
+
+                with self.assertLogs(
+                        'tap_salesforce.salesforce.local_oauth',
+                        level='ERROR') as captured:
+                    with self.assertRaisesRegex(
+                            LocalOAuthError, 'Local OAuth token exchange failed'):
+                        client.fetch_credentials('startup')
+
+                self.assertEqual(
+                    [request.url for request in adapter.requests],
+                    ['https://oauth.example/services/oauth2/token'])
+                self.assertEqual(adapter.requests[0].method, 'POST')
+                self.assertIn(
+                    'client_secret=client-secret', adapter.requests[0].body)
+                self.assertIn(
+                    'refresh_token=refresh-token-1', adapter.requests[0].body)
+                self.assertEqual(client.refresh_token, 'refresh-token-1')
+                self.assertEqual(log_path.read_text(encoding='utf-8'), '')
+                logged = ' '.join(captured.output)
+                for secret in ('client-secret', 'refresh-token-1',
+                               'redirect-access-token', 'redirect-refresh-token'):
+                    self.assertNotIn(secret, logged)
 
     def test_rejects_unsafe_or_malformed_base_urls_before_request(self):
         urls = (
@@ -184,7 +248,8 @@ class LocalOAuthClientTests(unittest.TestCase):
                     'client_secret': 'client-secret',
                     'refresh_token': 'refresh-token-1',
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
 
     def test_rejects_response_without_api_url(self):
         with tempfile.TemporaryDirectory() as directory:

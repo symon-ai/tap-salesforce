@@ -90,8 +90,12 @@ class LocalOAuthClient:
                     'client_secret': self.client_secret,
                     'refresh_token': self.refresh_token,
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
             response.raise_for_status()
+            if response.status_code in (301, 302, 303, 307, 308):
+                raise requests.HTTPError(
+                    'Local OAuth token endpoint redirects are not supported')
         except requests.RequestException as exc:
             LOGGER.error(
                 'Local OAuth exchange failed at %s '
