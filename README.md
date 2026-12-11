@@ -85,7 +85,9 @@ Config for reading an object
 
 Production imports use `token_broker`. Its endpoint supplies Salesforce access
 tokens authorized by the short-lived TaskAuth token. If `token_broker` is
-present, it always takes precedence over local OAuth configuration.
+present, it always takes precedence over local OAuth configuration. The tap
+can receive the connection's optional top-level `base_url`, but in broker
+mode it uses the broker's returned `instanceUrl` for Salesforce API calls.
 
 ## Running locally
 
@@ -211,8 +213,20 @@ Write decrypted values directly to an owner-only config outside source
 control; never send plaintext credentials to stdout, logs, shell arguments, or
 command history.
 
-`is_sandbox` defaults to `false`; set it to `true` to use
-`test.salesforce.com`. The refresh-token log path is optional and defaults to
+For a custom OAuth endpoint, set `local_oauth.base_url` to an HTTPS base URL,
+for example `https://salesforce-proxy.example.com/team/salesforce`. A
+top-level `base_url` takes precedence over `local_oauth.base_url`. The tap
+appends `/services/oauth2/token` to the base, keeping any path prefix. It uses
+the first nonempty `instance_url` or `service_url` in the token response for
+API calls. If the response contains neither, it uses the custom base URL; if
+no custom base is set, the tap reports an error.
+
+Without a custom base, the token endpoint uses `login.salesforce.com` by
+default or `test.salesforce.com` when `is_sandbox` is `true`. Base URLs must
+not include user credentials, a query, or a fragment. OAuth and Salesforce API
+requests use standard TLS certificate verification and do not follow redirects.
+
+The refresh-token log path is optional and defaults to
 the gitignored path shown above. Setting it to an empty string is invalid. The
 log file is owner-readable/writable only.
 

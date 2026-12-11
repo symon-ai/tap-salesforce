@@ -5,6 +5,8 @@ import time
 import requests
 from requests.exceptions import RequestException
 
+from tap_salesforce.salesforce.urls import normalize_https_base_url
+
 LOGGER = logging.getLogger(__name__)
 
 BROKER_REQUEST_TIMEOUT_SECONDS = 60
@@ -38,15 +40,23 @@ def build_broker_request(endpoint, reason, known_token_version=None):
 
 
 def parse_broker_response(response_json):
+    if not isinstance(response_json, dict):
+        raise TokenBrokerError("Token broker returned an invalid response")
     required_fields = ('accessToken', 'instanceUrl', 'tokenVersion')
     missing = [field for field in required_fields if field not in response_json]
     if missing:
         raise TokenBrokerError(
             "Token broker response missing required fields: {}".format(missing))
 
+    try:
+        instance_url = normalize_https_base_url(
+            response_json['instanceUrl'], 'Token broker response instanceUrl')
+    except ValueError as exc:
+        raise TokenBrokerError(str(exc)) from None
+
     return {
         'access_token': response_json['accessToken'],
-        'instance_url': response_json['instanceUrl'],
+        'instance_url': instance_url,
         'token_version': response_json['tokenVersion'],
     }
 
@@ -98,8 +108,13 @@ def fetch_broker_credentials(endpoint,
                 request['url'],
                 headers=headers,
                 data=request['body'],
-                timeout=BROKER_REQUEST_TIMEOUT_SECONDS)
+                timeout=BROKER_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
+            if resp.status_code in range(300, 400):
+                raise TokenBrokerError("Token broker returned a redirect")
             resp.raise_for_status()
+        except ValueError:
+            raise TokenBrokerError("Token broker request failed") from None
         except RequestException as exc:
             error_response = getattr(exc, 'response', None)
             if error_response is None:
@@ -126,7 +141,7 @@ def fetch_broker_credentials(endpoint,
                     BROKER_MAX_ATTEMPTS,
                     failure,
                     terminal_reason)
-                raise TokenBrokerError("Token broker request failed") from exc
+                raise TokenBrokerError("Token broker request failed") from None
 
             retry_delay = _get_retry_delay_seconds(error_response, attempt)
             LOGGER.warning(
@@ -141,13 +156,13 @@ def fetch_broker_credentials(endpoint,
 
         try:
             credentials = parse_broker_response(resp.json())
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError):
             LOGGER.error(
                 "Token broker request attempt %s/%s returned an invalid response",
                 attempt_number,
                 BROKER_MAX_ATTEMPTS)
             raise TokenBrokerError(
-                "Token broker returned invalid JSON") from exc
+                "Token broker returned invalid JSON") from None
         except TokenBrokerError:
             LOGGER.error(
                 "Token broker request attempt %s/%s returned an invalid response",

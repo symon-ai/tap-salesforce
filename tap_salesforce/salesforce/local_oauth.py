@@ -6,6 +6,8 @@ from pathlib import Path
 
 import requests
 
+from tap_salesforce.salesforce.urls import normalize_https_base_url
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -19,7 +21,7 @@ class LocalOAuthError(Exception):
     """Raised when local Salesforce OAuth authentication fails."""
 
 
-def validate_local_oauth_config(local_oauth):
+def validate_local_oauth_config(local_oauth, base_url=None):
     if not isinstance(local_oauth, dict):
         raise LocalOAuthError('local_oauth must be an object')
 
@@ -40,12 +42,23 @@ def validate_local_oauth_config(local_oauth):
         raise LocalOAuthError(
             'local_oauth.refresh_token_log_path must be a non-empty string')
 
+    field = 'base_url'
+    if base_url is None:
+        base_url = local_oauth.get('base_url')
+        field = 'local_oauth.base_url'
+    if base_url is not None:
+        try:
+            return normalize_https_base_url(base_url, field)
+        except ValueError as exc:
+            raise LocalOAuthError(str(exc)) from None
+    return None
+
 
 class LocalOAuthClient:
     """Exchanges a local refresh token and preserves rotated replacements."""
 
-    def __init__(self, local_oauth, session=None):
-        validate_local_oauth_config(local_oauth)
+    def __init__(self, local_oauth, session=None, base_url=None):
+        self.base_url = validate_local_oauth_config(local_oauth, base_url)
         self.client_id = local_oauth['client_id']
         self.client_secret = local_oauth['client_secret']
         self.refresh_token = local_oauth['refresh_token']
@@ -59,7 +72,7 @@ class LocalOAuthClient:
     @property
     def token_url(self):
         domain = 'test.salesforce.com' if self.is_sandbox else 'login.salesforce.com'
-        return 'https://{}/services/oauth2/token'.format(domain)
+        return '{}/services/oauth2/token'.format(self.base_url or 'https://' + domain)
 
     def fetch_credentials(self, reason):
         if reason not in LOCAL_OAUTH_REASONS:
@@ -76,31 +89,32 @@ class LocalOAuthClient:
                     'client_secret': self.client_secret,
                     'refresh_token': self.refresh_token,
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
+            if response.status_code in range(300, 400):
+                raise LocalOAuthError('Local OAuth token endpoint returned a redirect')
             response.raise_for_status()
-        except requests.RequestException as exc:
+        except (requests.RequestException, ValueError):
             LOGGER.error(
                 'Local OAuth exchange failed at %s '
                 '(sandbox=%s, reason=%s)',
                 self._format_timestamp(exchanged_at),
                 self.is_sandbox,
                 reason)
-            raise LocalOAuthError('Local OAuth token exchange failed') from exc
+            raise LocalOAuthError('Local OAuth token exchange failed') from None
 
         try:
             payload = response.json()
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError):
             raise LocalOAuthError(
-                'Local OAuth token endpoint returned invalid JSON') from exc
+                'Local OAuth token endpoint returned invalid JSON') from None
+        if not isinstance(payload, dict):
+            raise LocalOAuthError('Local OAuth token endpoint returned an invalid response')
 
         access_token = payload.get('access_token')
-        instance_url = payload.get('instance_url')
         if not isinstance(access_token, str) or not access_token.strip():
             raise LocalOAuthError(
                 'Local OAuth response missing access_token')
-        if not isinstance(instance_url, str) or not instance_url.strip():
-            raise LocalOAuthError(
-                'Local OAuth response missing instance_url')
 
         returned_refresh_token = payload.get('refresh_token')
         has_new_refresh_token = (
@@ -114,6 +128,7 @@ class LocalOAuthClient:
                 returned_refresh_token,
                 exchanged_at)
 
+        instance_url = self._api_base_url(payload)
         LOGGER.info(
             'Local OAuth exchange completed at %s '
             '(sandbox=%s, reason=%s, new_refresh_token_returned=%s, '
@@ -132,6 +147,18 @@ class LocalOAuthClient:
                 payload.get('issued_at')
                 or self._format_timestamp(exchanged_at)),
         }
+
+    def _api_base_url(self, payload):
+        for field in ('instance_url', 'service_url'):
+            value = payload.get(field)
+            if isinstance(value, str) and value.strip():
+                try:
+                    return normalize_https_base_url(value, 'Local OAuth response ' + field)
+                except ValueError as exc:
+                    raise LocalOAuthError(str(exc)) from None
+        if self.base_url is not None:
+            return self.base_url
+        raise LocalOAuthError('Local OAuth response missing instance_url or service_url')
 
     def _prepare_refresh_token_log(self):
         try:

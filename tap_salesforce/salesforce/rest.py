@@ -3,6 +3,7 @@ import singer
 import singer.utils as singer_utils
 from requests.exceptions import HTTPError
 from tap_salesforce.salesforce.exceptions import TapSalesforceException
+from tap_salesforce.salesforce.urls import pagination_path
 
 LOGGER = singer.get_logger()
 
@@ -102,4 +103,5 @@ class Rest():
             if next_records_url is None:
                 break
 
-            url = "{}{}".format(self.sf.instance_url, next_records_url)
+            url = self.sf.instance_url + pagination_path(
+                next_records_url, self.sf.instance_url)

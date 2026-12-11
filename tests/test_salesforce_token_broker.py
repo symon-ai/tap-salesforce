@@ -10,6 +10,7 @@ from tap_salesforce.salesforce import (
     BROKER_REFRESH_CHECK_AFTER_SECONDS,
     Salesforce,
 )
+from tap_salesforce.salesforce.exceptions import TapSalesforceException
 from tap_salesforce.salesforce.rest import Rest
 from tap_salesforce.salesforce.token_broker import (
     BROKER_MAX_ATTEMPTS,
@@ -85,6 +86,21 @@ class TokenBrokerRequestTests(unittest.TestCase):
                          'https://example.my.salesforce.com')
         self.assertEqual(credentials['token_version'], 'v2')
         self.assertEqual(kwargs['timeout'], BROKER_REQUEST_TIMEOUT_SECONDS)
+        self.assertFalse(kwargs['allow_redirects'])
+
+    def test_broker_token_request_refuses_redirect(self):
+        response = requests.Response()
+        response.status_code = 307
+        response.headers['Location'] = 'https://other.example.test/?secret=hidden'
+        session = mock.Mock()
+        session.post.return_value = response
+
+        with self.assertRaisesRegex(TokenBrokerError, 'returned a redirect') as ctx:
+            fetch_broker_credentials('https://broker.example/token', 'startup',
+                                     'task-token', session=session)
+        self.assertNotIn('secret=hidden', str(ctx.exception))
+        session.post.assert_called_once()
+        self.assertFalse(session.post.call_args.kwargs['allow_redirects'])
 
     @mock.patch('tap_salesforce.salesforce.token_broker.time.sleep')
     def test_fetch_broker_credentials_does_not_leak_token_on_failure(
@@ -247,6 +263,26 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             BROKER_REFRESH_CHECK_AFTER_SECONDS)
         self.assertIsNotNone(sf._last_broker_check_at)
 
+    def test_only_broker_api_url_is_used_when_top_level_base_is_configured(self):
+        sf = Salesforce(**_base_salesforce_kwargs(
+            base_url='https://configured.example.test/proxy'))
+        broker_response = mock.Mock()
+        broker_response.json.return_value = {
+            'accessToken': 'broker-access',
+            'instanceUrl': 'https://broker-api.example.test/path/',
+            'tokenVersion': 'v1',
+        }
+        api_response = mock.Mock(headers={})
+        with mock.patch.object(sf.session, 'post', return_value=broker_response) as post, \
+                mock.patch.object(sf.session, 'get', return_value=api_response) as get:
+            sf.login()
+            sf.describe()
+
+        self.assertEqual(post.call_args.args[0], 'https://broker.example/token')
+        self.assertEqual(get.call_args.args[0],
+                         'https://broker-api.example.test/path/services/data/v52.0/sobjects/Account/describe')
+        self.assertEqual(get.call_args.kwargs['headers']['Authorization'], 'Bearer broker-access')
+
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_request_skips_periodic_validation_before_interval(self, mock_fetch):
         sf = self._broker_salesforce()
@@ -278,16 +314,16 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             'Bearer current-access')
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
-    def test_request_validates_due_token_before_sending(self, mock_fetch):
+    def test_periodic_refresh_rebases_request_and_network_retry(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials(
-            'old-access', 'https://instance.salesforce.com', 'v-old')
+            'old-access', 'https://instance.salesforce.com/old/proxy', 'v-old')
         sf.refresh_check_after_seconds = 900
         sf._last_broker_check_at = 100
 
         mock_fetch.return_value = {
             'access_token': 'new-access',
-            'instance_url': 'https://new-instance.salesforce.com',
+            'instance_url': 'https://new-instance.salesforce.com/new/proxy',
             'token_version': 'v-new',
         }
         success_response = mock.Mock()
@@ -297,14 +333,14 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         headers = {'Authorization': 'Bearer old-access'}
         with mock.patch(
                 'tap_salesforce.salesforce.time.monotonic',
-                return_value=1000):
+                return_value=1000), mock.patch('time.sleep'):
             with mock.patch.object(
                     sf.session,
                     'get',
-                    return_value=success_response) as mock_get:
+                    side_effect=[requests.exceptions.Timeout(), success_response]) as mock_get:
                 sf._make_request(
                     'GET',
-                    'https://instance.salesforce.com/services/data/v52.0/queryAll',
+                    'https://instance.salesforce.com/old/proxy/services/data/v52.0/queryAll',
                     headers=headers)
 
         mock_fetch.assert_called_once_with(
@@ -317,9 +353,9 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         self.assertEqual(
             mock_get.call_args.kwargs['headers']['Authorization'],
             'Bearer new-access')
-        self.assertEqual(
-            mock_get.call_args.args[0],
-            'https://new-instance.salesforce.com/services/data/v52.0/queryAll')
+        expected_url = 'https://new-instance.salesforce.com/new/proxy/services/data/v52.0/queryAll'
+        self.assertEqual([call.args[0] for call in mock_get.call_args_list],
+                         [expected_url, expected_url])
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_periodic_validation_failure_continues_with_current_token(
@@ -402,7 +438,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
     def test_invalid_session_updates_headers_for_later_rest_pages(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials(
-            'old-access', 'https://instance.salesforce.com', 'v-old')
+            'old-access', 'https://instance.salesforce.com/old/proxy', 'v-old')
 
         invalid_response = mock.Mock()
         invalid_response.json.return_value = [{
@@ -417,7 +453,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         first_page.raise_for_status = mock.Mock()
         first_page.json.return_value = {
             'records': [{'Id': 'first'}],
-            'nextRecordsUrl': '/services/data/v52.0/query/next',
+            'nextRecordsUrl': '/old/proxy/services/data/v52.0/query/next?cursor=abc',
         }
 
         second_page = mock.Mock()
@@ -425,12 +461,17 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         second_page.raise_for_status = mock.Mock()
         second_page.json.return_value = {
             'records': [{'Id': 'second'}],
+            'nextRecordsUrl': '/services/data/v52.0/query/last',
+        }
+        last_page = mock.Mock(headers={})
+        last_page.json.return_value = {
+            'records': [{'Id': 'last'}],
             'nextRecordsUrl': None,
         }
 
         mock_fetch.return_value = {
             'access_token': 'new-access',
-            'instance_url': 'https://instance.salesforce.com',
+            'instance_url': 'https://instance.salesforce.com/new/proxy',
             'token_version': 'v-new',
         }
 
@@ -438,19 +479,58 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         with mock.patch.object(
                 sf.session,
                 'get',
-                side_effect=[invalid_response, first_page, second_page]) as mock_get:
+                side_effect=[first_page, invalid_response, second_page, last_page]) as mock_get:
             records = list(Rest(sf)._sync_records(
-                'https://instance.salesforce.com/services/data/v52.0/queryAll',
+                'https://instance.salesforce.com/old/proxy/services/data/v52.0/queryAll',
                 headers,
                 {'q': 'SELECT Id FROM Account'}))
 
-        self.assertEqual(records, [{'Id': 'first'}, {'Id': 'second'}])
-        self.assertEqual(mock_get.call_count, 3)
+        self.assertEqual(records, [{'Id': 'first'}, {'Id': 'second'}, {'Id': 'last'}])
+        self.assertEqual(
+            [call.args[0] for call in mock_get.call_args_list],
+            [
+                'https://instance.salesforce.com/old/proxy/services/data/v52.0/queryAll',
+                'https://instance.salesforce.com/old/proxy/services/data/v52.0/query/next?cursor=abc',
+                'https://instance.salesforce.com/new/proxy/services/data/v52.0/query/next?cursor=abc',
+                'https://instance.salesforce.com/new/proxy/services/data/v52.0/query/last',
+            ])
         self.assertEqual(headers['Authorization'], 'Bearer new-access')
         self.assertEqual(
-            mock_get.call_args_list[2].kwargs['headers']['Authorization'],
+            mock_get.call_args_list[3].kwargs['headers']['Authorization'],
             'Bearer new-access')
         mock_fetch.assert_called_once()
+
+    def test_rest_pagination_rejects_an_external_url(self):
+        sf = self._broker_salesforce()
+        sf._set_session_credentials('access-token', 'https://instance.salesforce.com/proxy')
+        first_page = mock.Mock(headers={})
+        first_page.json.return_value = {
+            'records': [],
+            'nextRecordsUrl': 'https://other.example.test/?secret=hidden',
+        }
+        with mock.patch.object(sf.session, 'get', return_value=first_page) as get:
+            with self.assertRaisesRegex(ValueError, 'invalid pagination URL') as ctx:
+                list(Rest(sf)._sync_records(
+                    sf.instance_url + '/services/data/v52.0/queryAll',
+                    sf._get_standard_headers(), {}))
+        self.assertNotIn('secret=hidden', str(ctx.exception))
+        get.assert_called_once()
+
+    def test_api_does_not_forward_session_headers_on_redirect(self):
+        sf = self._broker_salesforce()
+        sf._set_session_credentials('access-token', 'https://instance.salesforce.com/proxy')
+        response = mock.Mock(status_code=307, headers={
+            'Location': 'https://other.example.test/?secret=hidden',
+        })
+        with mock.patch.object(sf.session, 'get', return_value=response) as get:
+            with self.assertRaisesRegex(TapSalesforceException, 'returned a redirect') as ctx:
+                sf._make_request(
+                    'GET', sf.instance_url + '/services/async/52.0/job/123',
+                    headers={'X-SFDC-Session': 'access-token'})
+        self.assertNotIn('secret=hidden', str(ctx.exception))
+        get.assert_called_once()
+        self.assertFalse(get.call_args.kwargs['allow_redirects'])
+        response.close.assert_called_once()
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_invalid_session_retries_post_once_on_explicit_error(self, mock_fetch):
@@ -493,7 +573,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
     def test_invalid_session_does_not_retry_network_failures(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials('old-access', 'https://instance.salesforce.com', 'v-old')
-        make_request = getattr(sf._make_request, '__wrapped__', sf._make_request)
+        make_request = sf._make_request_on_current_instance.__wrapped__
 
         with mock.patch.object(
                 sf.session,
@@ -503,7 +583,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
                 make_request(
                     sf,
                     'GET',
-                    'https://instance.salesforce.com/services/data/v52.0/queryAll',
+                    '/services/data/v52.0/queryAll',
                     headers={'Authorization': 'Bearer old-access'})
 
         mock_get.assert_called_once()
@@ -513,7 +593,6 @@ class SalesforceBrokerModeTests(unittest.TestCase):
     def test_invalid_session_does_not_retry_uncertain_failures(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials('old-access', 'https://instance.salesforce.com', 'v-old')
-        make_request = getattr(sf._make_request, '__wrapped__', sf._make_request)
 
         invalid_response = mock.Mock()
         invalid_response.json.side_effect = ValueError('not json')
@@ -522,8 +601,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
 
         with mock.patch.object(sf.session, 'get', return_value=invalid_response) as mock_get:
             with self.assertRaises(HTTPError):
-                make_request(
-                    sf,
+                sf._make_request(
                     'GET',
                     'https://instance.salesforce.com/services/data/v52.0/queryAll',
                     headers={'Authorization': 'Bearer old-access'})
@@ -673,6 +751,15 @@ class TokenBrokerResponseTests(unittest.TestCase):
             parsed['instance_url'],
             'https://example.salesforce.com')
         self.assertEqual(parsed['token_version'], 'v3')
+
+    def test_parse_broker_response_rejects_malformed_api_url(self):
+        with self.assertRaisesRegex(TokenBrokerError, 'instanceUrl must be an HTTPS URL') as ctx:
+            parse_broker_response({
+                'accessToken': 'abc',
+                'instanceUrl': 'https://example.test/?secret=hidden',
+                'tokenVersion': 'v3',
+            })
+        self.assertNotIn('secret=hidden', str(ctx.exception))
 
 
 if __name__ == '__main__':

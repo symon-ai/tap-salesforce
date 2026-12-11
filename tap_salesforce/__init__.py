@@ -14,6 +14,7 @@ from tap_salesforce.salesforce.exceptions import (
     TapSalesforceException, TapSalesforceQuotaExceededException, SymonException)
 from tap_salesforce.salesforce.local_oauth import (
     LocalOAuthError, validate_local_oauth_config)
+from tap_salesforce.salesforce.urls import normalize_https_base_url
 from requests.exceptions import RequestException
 
 LOGGER = singer.get_logger()
@@ -37,15 +38,19 @@ def validate_config(config):
 
 
 def resolve_auth_mode(config):
+    base_url = config.get('base_url')
     if 'token_broker' not in config:
         if config.get('auth_mode') != 'local':
             raise Exception(
                 "token_broker is required unless auth_mode is 'local'")
         try:
-            validate_local_oauth_config(config.get('local_oauth'))
+            validate_local_oauth_config(config.get('local_oauth'), base_url)
         except LocalOAuthError as exc:
             raise Exception(str(exc)) from exc
         return 'local'
+
+    if base_url is not None:
+        normalize_https_base_url(base_url, 'base_url')
 
     token_broker = config['token_broker']
     if not isinstance(token_broker, dict):
@@ -619,7 +624,8 @@ def main_impl():
             filters=CONFIG.get('filters'),
             auth_mode=resolve_auth_mode(CONFIG),
             token_broker=CONFIG.get('token_broker'),
-            local_oauth=CONFIG.get('local_oauth')
+            local_oauth=CONFIG.get('local_oauth'),
+            base_url=CONFIG.get('base_url')
         )
 
         sf.login()
