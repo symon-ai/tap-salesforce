@@ -440,6 +440,7 @@ class Salesforce():
         if self._validate_broker_token_if_due():
             self._update_auth_headers(headers)
 
+        # Requests strips Authorization on cross-host redirects, but not X-SFDC-Session.
         url = self.instance_url + path
         try:
             if http_method == "GET":

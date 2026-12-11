@@ -517,20 +517,40 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         get.assert_called_once()
 
     def test_api_does_not_forward_session_headers_on_redirect(self):
+        def redirect(request, **_kwargs):
+            response = requests.Response()
+            response.status_code = 307
+            response.request = request
+            response.url = request.url
+            response.headers['Location'] = 'https://other.example.test/?secret=hidden'
+            response._content = b''
+            response._content_consumed = True
+            return response
+
         sf = self._broker_salesforce()
+        self.addCleanup(sf.session.close)
+        sf.session.trust_env = False
         sf._set_session_credentials('access-token', 'https://instance.salesforce.com/proxy')
-        response = mock.Mock(status_code=307, headers={
-            'Location': 'https://other.example.test/?secret=hidden',
-        })
-        with mock.patch.object(sf.session, 'get', return_value=response) as get:
-            with self.assertRaisesRegex(TapSalesforceException, 'returned a redirect') as ctx:
-                sf._make_request(
-                    'GET', sf.instance_url + '/services/async/52.0/job/123',
-                    headers={'X-SFDC-Session': 'access-token'})
-        self.assertNotIn('secret=hidden', str(ctx.exception))
-        get.assert_called_once()
-        self.assertFalse(get.call_args.kwargs['allow_redirects'])
-        response.close.assert_called_once()
+        api_url = sf.instance_url + '/services/async/52.0/job/123'
+        adapter = mock.Mock()
+        adapter.send.side_effect = redirect
+        sf.session.mount('https://', adapter)
+
+        for method in ('GET', 'POST'):
+            with self.subTest(method=method):
+                adapter.send.reset_mock()
+                with self.assertRaisesRegex(TapSalesforceException, 'returned a redirect') as ctx:
+                    sf._make_request(method, api_url, headers={
+                        'Authorization': 'Bearer access-token',
+                        'X-SFDC-Session': 'access-token',
+                    })
+                self.assertNotIn('secret=hidden', str(ctx.exception))
+                adapter.send.assert_called_once()
+                request = adapter.send.call_args.args[0]
+                self.assertEqual(request.method, method)
+                self.assertEqual(request.url, api_url)
+                self.assertEqual(request.headers['X-SFDC-Session'], 'access-token')
+                self.assertTrue(adapter.send.call_args.kwargs['verify'])
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_invalid_session_retries_post_once_on_explicit_error(self, mock_fetch):
