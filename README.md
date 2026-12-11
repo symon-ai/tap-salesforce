@@ -219,7 +219,8 @@ log file is owner-readable/writable only.
 Set optional `local_oauth.base_url` to your Salesforce OAuth base URL (for
 example, `https://example.my.salesforce.com`) to override the production or
 sandbox token endpoint. A top-level `base_url` is also accepted when the local
-setting is absent. API calls use the exchange response's `instance_url`, or
+setting is absent. Overrides must be valid HTTPS URLs; proxy paths are supported.
+API calls use the exchange response's `instance_url`, or
 `service_url` when `instance_url` is absent. Broker authentication continues
 to use the instance URL supplied by the broker.
 

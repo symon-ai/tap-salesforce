@@ -128,8 +128,8 @@ class LocalOAuthClientTests(unittest.TestCase):
                 }
                 client = LocalOAuthClient(
                     _local_oauth(Path(directory) / 'tokens.jsonl',
-                                 base_url='https://custom.example/', is_sandbox=True),
-                    session=session, base_url='https://ignored.example')
+                                 base_url='https://custom.example/proxy/', is_sandbox=True),
+                    session=session, base_url='http://ignored.example')
 
                 credentials = client.fetch_credentials('startup')
                 client.fetch_credentials('periodic')
@@ -137,7 +137,54 @@ class LocalOAuthClientTests(unittest.TestCase):
                 self.assertEqual(credentials['instance_url'], expected)
                 self.assertEqual(
                     [entry.args[0] for entry in session.post.call_args_list],
-                    ['https://custom.example/services/oauth2/token'] * 2)
+                    ['https://custom.example/proxy/services/oauth2/token'] * 2)
+
+    def test_rejects_unsafe_or_malformed_base_urls_before_request(self):
+        urls = (
+            'http://public.example', 'ftp://public.example',
+            '//public.example', 'https://', 'https://[invalid',
+            'https://public.example:invalid', 'https://public.example:65536',
+            'https://public example', 'https://public.example\n', 123,
+        )
+        for base_url in urls:
+            for source in ('nested', 'top-level'):
+                with self.subTest(base_url=base_url, source=source), \
+                        tempfile.TemporaryDirectory() as directory:
+                    session = mock.Mock()
+                    config = _local_oauth(Path(directory) / 'tokens.jsonl')
+                    if source == 'nested':
+                        config['base_url'] = base_url
+                    client = LocalOAuthClient(
+                        config, session=session,
+                        base_url=base_url if source == 'top-level' else None)
+
+                    with self.assertRaisesRegex(LocalOAuthError, 'valid HTTPS URL'):
+                        client.fetch_credentials('startup')
+
+                    session.post.assert_not_called()
+
+    def test_uses_top_level_https_proxy_url_with_certificate_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = mock.Mock()
+            session.post.return_value.json.return_value = {
+                'access_token': 'access-token',
+                'instance_url': 'https://instance.example',
+            }
+            client = LocalOAuthClient(
+                _local_oauth(Path(directory) / 'tokens.jsonl'),
+                session=session, base_url='https://proxy.example:8443/oauth/')
+
+            client.fetch_credentials('startup')
+
+            session.post.assert_called_once_with(
+                'https://proxy.example:8443/oauth/services/oauth2/token',
+                data={
+                    'grant_type': 'refresh_token',
+                    'client_id': 'client-id',
+                    'client_secret': 'client-secret',
+                    'refresh_token': 'refresh-token-1',
+                },
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
 
     def test_rejects_response_without_api_url(self):
         with tempfile.TemporaryDirectory() as directory:

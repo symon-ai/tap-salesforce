@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -61,6 +62,17 @@ class LocalOAuthClient:
     def token_url(self):
         domain = 'test.salesforce.com' if self.is_sandbox else 'login.salesforce.com'
         base_url = self.base_url or 'https://{}'.format(domain)
+        try:
+            if not isinstance(base_url, str) or any(
+                    character.isspace() for character in base_url):
+                raise ValueError
+            parsed_url = urlsplit(base_url)
+            if parsed_url.scheme != 'https' or not parsed_url.hostname:
+                raise ValueError
+            parsed_url.port  # Validate an explicitly configured port as well.
+        except ValueError as exc:
+            raise LocalOAuthError(
+                'Local OAuth base URL must be a valid HTTPS URL') from exc
         return '{}/services/oauth2/token'.format(base_url.rstrip('/'))
 
     def fetch_credentials(self, reason):
