@@ -222,6 +222,53 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         return Salesforce(**_base_salesforce_kwargs())
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
+    def test_refresh_rebases_prefixed_rest_bulk_and_report_requests(self, fetch):
+        cases = (
+            ('GET', '/services/data/v52.0/queryAll?q=SELECT+Id'),
+            ('GET', '/services/async/52.0/job/job-1/batch/batch-1/result'),
+            ('POST', '/services/data/v48.0/analytics/reports/query'),
+        )
+        for reason in ('periodic', 'invalid_session'):
+            for method, suffix in cases:
+                with self.subTest(reason=reason, method=method, suffix=suffix):
+                    sf = self._broker_salesforce()
+                    sf._set_session_credentials(
+                        'old-access', 'https://customer.example/gateway-v1/', 'v1')
+                    sf.refresh_check_after_seconds = None
+                    if reason == 'periodic':
+                        sf.refresh_check_after_seconds = 0
+                        sf._last_broker_check_at = 0
+                    fetch.return_value = {
+                        'access_token': 'new-access',
+                        'instance_url': 'https://other.example/gateway-v2/',
+                        'token_version': 'v2',
+                    }
+                    success = mock.Mock(headers={})
+                    responses = [success]
+                    if reason == 'invalid_session':
+                        invalid = mock.Mock(status_code=401)
+                        invalid.raise_for_status.side_effect = HTTPError(response=invalid)
+                        responses.insert(0, invalid)
+
+                    with mock.patch.object(
+                            sf.session, method.lower(), side_effect=responses) as request:
+                        self.assertIs(
+                            sf._make_request(
+                                method,
+                                'https://customer.example/gateway-v1' + suffix,
+                                headers={'Authorization': 'Bearer old-access'},
+                                body='{}'),
+                            success)
+
+                    self.assertEqual(
+                        request.call_args.args[0],
+                        'https://other.example/gateway-v2' + suffix)
+                    self.assertEqual(
+                        request.call_args.kwargs['headers']['Authorization'],
+                        'Bearer new-access')
+                    self.assertEqual(fetch.call_args.kwargs['reason'], reason)
+
+    @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_startup_login_uses_broker(self, mock_fetch):
         mock_fetch.return_value = {
             'access_token': 'broker-access',
