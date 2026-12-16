@@ -78,6 +78,43 @@ class LocalOAuthConfigTests(unittest.TestCase):
 
 
 class LocalOAuthClientTests(unittest.TestCase):
+    def test_token_endpoint_and_api_endpoint_precedence(self):
+        cases = (
+            (None, False, {}, 'https://login.salesforce.com',
+             'https://login.salesforce.com'),
+            (None, True, {}, 'https://test.salesforce.com',
+             'https://test.salesforce.com'),
+            ('https://customer.example/', True, {}, 'https://customer.example',
+             'https://customer.example'),
+            ('https://customer.example', False,
+             {'service_url': 'https://service.example'},
+             'https://customer.example', 'https://service.example'),
+            ('https://customer.example', False,
+             {'instance_url': 'https://instance.example',
+              'service_url': 'https://service.example'},
+             'https://customer.example', 'https://instance.example'),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for base_url, sandbox, endpoints, auth_base, api_base in cases:
+                with self.subTest(base_url=base_url, sandbox=sandbox, endpoints=endpoints):
+                    session = mock.Mock()
+                    session.post.return_value.json.return_value = {
+                        'access_token': 'opaque-access-token',
+                        **endpoints,
+                    }
+                    client = LocalOAuthClient(
+                        _local_oauth(Path(directory) / 'tokens.jsonl',
+                                     is_sandbox=sandbox),
+                        session=session,
+                        base_url=base_url)
+
+                    credentials = client.fetch_credentials('startup')
+
+                    self.assertEqual(
+                        session.post.call_args.args[0],
+                        auth_base + '/services/oauth2/token')
+                    self.assertEqual(credentials['instance_url'], api_base)
+
     def test_uses_sandbox_endpoint_and_preserves_request_secrets_in_memory_only(self):
         with tempfile.TemporaryDirectory() as directory:
             response = mock.Mock()
@@ -158,6 +195,36 @@ class LocalOAuthClientTests(unittest.TestCase):
 
 
 class LocalOAuthSalesforceTests(unittest.TestCase):
+    @mock.patch('tap_salesforce.salesforce.requests.Session')
+    def test_custom_base_routes_api_requests_when_token_has_no_endpoint(self, session_factory):
+        session = session_factory.return_value
+        session.post.return_value.json.return_value = {
+            'access_token': 'opaque-access-token',
+        }
+        session.get.return_value.json.return_value = {'fields': []}
+        session.get.return_value.headers = {}
+        with tempfile.TemporaryDirectory() as directory:
+            salesforce = Salesforce(
+                default_start_date='2020-01-01T00:00:00Z',
+                source_type='object',
+                object_name='Account',
+                auth_mode='local',
+                local_oauth=_local_oauth(Path(directory) / 'tokens.jsonl'),
+                base_url='https://customer.example/')
+
+            salesforce.login()
+            self.assertEqual(salesforce.describe(), {'fields': []})
+
+            self.assertEqual(
+                session.post.call_args.args[0],
+                'https://customer.example/services/oauth2/token')
+            self.assertEqual(
+                session.get.call_args.args[0],
+                'https://customer.example/services/data/v52.0/sobjects/Account/describe')
+            self.assertEqual(
+                session.get.call_args.kwargs['headers']['Authorization'],
+                'Bearer opaque-access-token')
+
     @mock.patch.object(Salesforce, '_login_local')
     def test_existing_refresh_reasons_dispatch_to_local_oauth(self, login_local):
         with tempfile.TemporaryDirectory() as directory:

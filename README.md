@@ -87,6 +87,13 @@ Production imports use `token_broker`. Its endpoint supplies Salesforce access
 tokens authorized by the short-lived TaskAuth token. If `token_broker` is
 present, it always takes precedence over local OAuth configuration.
 
+For direct local OAuth, optional top-level `base_url` selects the Salesforce
+server for token exchanges. Without it, `local_oauth.is_sandbox` selects
+`https://test.salesforce.com` or, by default, `https://login.salesforce.com`.
+API requests use the token response's `instance_url`, then `service_url`, then
+the configured or default Salesforce base URL. `base_url` does not change
+`token_broker.endpoint`.
+
 ## Running locally
 
 ### Recommended: token broker
