@@ -212,7 +212,13 @@ control; never send plaintext credentials to stdout, logs, shell arguments, or
 command history.
 
 `is_sandbox` defaults to `false`; set it to `true` to use
-`test.salesforce.com`. The refresh-token log path is optional and defaults to
+`test.salesforce.com`. Set the optional top-level `base_url` (for example,
+`https://gateway.example.com/salesforce`) to override the local OAuth host.
+Only use a gateway you trust with your OAuth credentials. API calls use the
+first available `instance_url` or `service_url` returned by OAuth, otherwise
+they keep the current API URL (initially `base_url` or the default). In broker
+mode the broker supplies the API URL; the tap does not exchange OAuth tokens.
+The refresh-token log path is optional and defaults to
 the gitignored path shown above. Setting it to an empty string is invalid. The
 log file is owner-readable/writable only.
 

@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -17,6 +18,25 @@ DEFAULT_REFRESH_TOKEN_LOG_PATH = (
 
 class LocalOAuthError(Exception):
     """Raised when local Salesforce OAuth authentication fails."""
+
+
+def _normalize_base_url(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+        try:
+            url = urlsplit(value)
+            if (url.scheme == 'https' and url.hostname
+                    and url.username is None and url.port != 0
+                    and not any(char in value for char in '?#\\')
+                    and not any(char.isspace() for char in value)):
+                return value.rstrip('/')
+        except ValueError:
+            pass
+    raise LocalOAuthError('Salesforce base URL must be an HTTPS URL without credentials, a query, or a fragment')
 
 
 def validate_local_oauth_config(local_oauth):
@@ -44,12 +64,15 @@ def validate_local_oauth_config(local_oauth):
 class LocalOAuthClient:
     """Exchanges a local refresh token and preserves rotated replacements."""
 
-    def __init__(self, local_oauth, session=None):
+    def __init__(self, local_oauth, session=None, base_url=None):
         validate_local_oauth_config(local_oauth)
         self.client_id = local_oauth['client_id']
         self.client_secret = local_oauth['client_secret']
         self.refresh_token = local_oauth['refresh_token']
         self.is_sandbox = local_oauth.get('is_sandbox', False)
+        default_host = 'test.salesforce.com' if self.is_sandbox else 'login.salesforce.com'
+        self.base_url = _normalize_base_url(base_url) or f'https://{default_host}'
+        self.instance_url = self.base_url
         self.refresh_token_log_path = Path(local_oauth.get(
             'refresh_token_log_path',
             DEFAULT_REFRESH_TOKEN_LOG_PATH))
@@ -58,8 +81,7 @@ class LocalOAuthClient:
 
     @property
     def token_url(self):
-        domain = 'test.salesforce.com' if self.is_sandbox else 'login.salesforce.com'
-        return 'https://{}/services/oauth2/token'.format(domain)
+        return f'{self.base_url}/services/oauth2/token'
 
     def fetch_credentials(self, reason):
         if reason not in LOCAL_OAUTH_REASONS:
@@ -76,7 +98,8 @@ class LocalOAuthClient:
                     'client_secret': self.client_secret,
                     'refresh_token': self.refresh_token,
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
             response.raise_for_status()
         except requests.RequestException as exc:
             LOGGER.error(
@@ -94,13 +117,13 @@ class LocalOAuthClient:
                 'Local OAuth token endpoint returned invalid JSON') from exc
 
         access_token = payload.get('access_token')
-        instance_url = payload.get('instance_url')
         if not isinstance(access_token, str) or not access_token.strip():
             raise LocalOAuthError(
                 'Local OAuth response missing access_token')
-        if not isinstance(instance_url, str) or not instance_url.strip():
-            raise LocalOAuthError(
-                'Local OAuth response missing instance_url')
+        response_url = next(
+            (value for value in (payload.get('instance_url'), payload.get('service_url'))
+             if isinstance(value, str) and value.strip()), None)
+        instance_url = _normalize_base_url(response_url) or self.instance_url
 
         returned_refresh_token = payload.get('refresh_token')
         has_new_refresh_token = (
@@ -125,6 +148,7 @@ class LocalOAuthClient:
             has_new_refresh_token,
             self.refresh_token_log_path)
 
+        self.instance_url = instance_url
         return {
             'access_token': access_token,
             'instance_url': instance_url,

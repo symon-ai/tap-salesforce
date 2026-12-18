@@ -278,16 +278,16 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             'Bearer current-access')
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
-    def test_request_validates_due_token_before_sending(self, mock_fetch):
+    def test_request_validates_due_token_and_retries_on_the_new_api_url(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials(
-            'old-access', 'https://instance.salesforce.com', 'v-old')
+            'old-access', 'https://instance.salesforce.com/old', 'v-old')
         sf.refresh_check_after_seconds = 900
         sf._last_broker_check_at = 100
 
         mock_fetch.return_value = {
             'access_token': 'new-access',
-            'instance_url': 'https://new-instance.salesforce.com',
+            'instance_url': 'https://new-instance.salesforce.com/new',
             'token_version': 'v-new',
         }
         success_response = mock.Mock()
@@ -295,17 +295,16 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         success_response.raise_for_status = mock.Mock()
 
         headers = {'Authorization': 'Bearer old-access'}
-        with mock.patch(
-                'tap_salesforce.salesforce.time.monotonic',
-                return_value=1000):
-            with mock.patch.object(
-                    sf.session,
-                    'get',
-                    return_value=success_response) as mock_get:
-                sf._make_request(
-                    'GET',
-                    'https://instance.salesforce.com/services/data/v52.0/queryAll',
-                    headers=headers)
+        with (mock.patch('tap_salesforce.salesforce.time.monotonic',
+                         return_value=1000),
+              mock.patch('backoff._sync.time.sleep'),
+              mock.patch.object(sf.session, 'get', side_effect=[
+                  requests.exceptions.ConnectionError('transient network error'),
+                  success_response]) as mock_get):
+            sf._make_request(
+                'GET',
+                'https://instance.salesforce.com/old/services/data/v52.0/queryAll',
+                headers=headers)
 
         mock_fetch.assert_called_once_with(
             endpoint='https://broker.example/token',
@@ -318,8 +317,8 @@ class SalesforceBrokerModeTests(unittest.TestCase):
             mock_get.call_args.kwargs['headers']['Authorization'],
             'Bearer new-access')
         self.assertEqual(
-            mock_get.call_args.args[0],
-            'https://new-instance.salesforce.com/services/data/v52.0/queryAll')
+            [call.args[0] for call in mock_get.call_args_list],
+            ['https://new-instance.salesforce.com/new/services/data/v52.0/queryAll'] * 2)
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_periodic_validation_failure_continues_with_current_token(
@@ -490,30 +489,26 @@ class SalesforceBrokerModeTests(unittest.TestCase):
         mock_fetch.assert_called_once()
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
-    def test_invalid_session_does_not_retry_network_failures(self, mock_fetch):
+    def test_network_backoff_does_not_redeem_credentials(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials('old-access', 'https://instance.salesforce.com', 'v-old')
-        make_request = getattr(sf._make_request, '__wrapped__', sf._make_request)
 
-        with mock.patch.object(
-                sf.session,
-                'get',
-                side_effect=requests.exceptions.ConnectionError('network down')) as mock_get:
-            with self.assertRaises(requests.exceptions.ConnectionError):
-                make_request(
-                    sf,
-                    'GET',
-                    'https://instance.salesforce.com/services/data/v52.0/queryAll',
-                    headers={'Authorization': 'Bearer old-access'})
+        network_error = requests.exceptions.ConnectionError('network down')
+        with (mock.patch('backoff._sync.time.sleep'),
+              mock.patch.object(sf.session, 'get', side_effect=network_error) as mock_get,
+              self.assertRaises(requests.exceptions.ConnectionError)):
+            sf._make_request(
+                'GET',
+                'https://instance.salesforce.com/services/data/v52.0/queryAll',
+                headers={'Authorization': 'Bearer old-access'})
 
-        mock_get.assert_called_once()
+        self.assertEqual(mock_get.call_count, 10)
         mock_fetch.assert_not_called()
 
     @mock.patch('tap_salesforce.salesforce.fetch_broker_credentials')
     def test_invalid_session_does_not_retry_uncertain_failures(self, mock_fetch):
         sf = self._broker_salesforce()
         sf._set_session_credentials('old-access', 'https://instance.salesforce.com', 'v-old')
-        make_request = getattr(sf._make_request, '__wrapped__', sf._make_request)
 
         invalid_response = mock.Mock()
         invalid_response.json.side_effect = ValueError('not json')
@@ -522,8 +517,7 @@ class SalesforceBrokerModeTests(unittest.TestCase):
 
         with mock.patch.object(sf.session, 'get', return_value=invalid_response) as mock_get:
             with self.assertRaises(HTTPError):
-                make_request(
-                    sf,
+                sf._make_request(
                     'GET',
                     'https://instance.salesforce.com/services/data/v52.0/queryAll',
                     headers={'Authorization': 'Bearer old-access'})

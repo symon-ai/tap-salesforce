@@ -105,8 +105,41 @@ class LocalOAuthClientTests(unittest.TestCase):
                     'client_secret': 'client-secret',
                     'refresh_token': 'refresh-token-1',
                 },
-                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS)
+                timeout=LOCAL_OAUTH_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False)
             self.assertEqual(log_path.read_text(encoding='utf-8'), '')
+
+    def test_custom_token_endpoint_falls_back_then_preserves_the_returned_api_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = mock.Mock()
+            session.post.return_value.json.side_effect = [
+                {'access_token': 'opaque-one', 'instance_url': None},
+                {'access_token': 'opaque-two', 'instance_url': ' ',
+                 'service_url': ' https://api.example.com/tenant/ '},
+                {'access_token': 'opaque-three'},
+            ]
+            client = LocalOAuthClient(
+                _local_oauth(Path(directory) / 'tokens.jsonl', is_sandbox=True),
+                session=session, base_url=' https://proxy.example.com/tunnel/ ')
+
+            self.assertEqual(client.fetch_credentials('startup')['instance_url'],
+                             'https://proxy.example.com/tunnel')
+            self.assertEqual(client.fetch_credentials('periodic')['instance_url'],
+                             'https://api.example.com/tenant')
+            self.assertEqual(client.fetch_credentials('invalid_session')['instance_url'],
+                             'https://api.example.com/tenant')
+            self.assertEqual(
+                [call.args[0] for call in session.post.call_args_list],
+                ['https://proxy.example.com/tunnel/services/oauth2/token'] * 3)
+
+    def test_rejects_insecure_custom_urls_before_exchange(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'tokens.jsonl'
+            for url in ('http://proxy.example.com', 'https://u:p@proxy.example.com',
+                        'https://proxy.example.com?query=1', 'https://proxy.example.com#anchor'):
+                with self.subTest(url=url), self.assertRaises(LocalOAuthError):
+                    LocalOAuthClient(_local_oauth(path), base_url=url)
+            self.assertFalse(path.exists())
 
     @mock.patch('tap_salesforce.salesforce.local_oauth.LOGGER')
     def test_appends_each_rotated_token_with_timestamp_and_uses_latest_token(

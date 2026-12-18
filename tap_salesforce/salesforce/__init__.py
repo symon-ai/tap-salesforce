@@ -235,14 +235,15 @@ class Salesforce():
                  filters=None,
                  token_broker=None,
                  auth_mode=None,
-                 local_oauth=None):
+                 local_oauth=None,
+                 base_url=None):
         self.api_type = api_type.upper() if api_type else None
         self.token = token
         self.token_broker = token_broker or {}
         self.auth_mode = auth_mode or 'broker'
         self.session = requests.Session()
         self.local_oauth_client = (
-            LocalOAuthClient(local_oauth, session=self.session)
+            LocalOAuthClient(local_oauth, session=self.session, base_url=base_url)
             if self.auth_mode == 'local'
             else None)
         self.access_token = None
@@ -373,13 +374,14 @@ class Salesforce():
     def _get_standard_headers(self):
         return {"Authorization": "Bearer {}".format(self.access_token)}
 
-    def _with_current_instance_url(self, url):
+    def _with_current_instance_url(self, url, previous_base_url):
         request_url = urlsplit(url)
+        previous_base_path = urlsplit(previous_base_url).path.rstrip('/')
         instance_url = urlsplit(self.instance_url)
         return urlunsplit((
             instance_url.scheme,
             instance_url.netloc,
-            request_url.path,
+            instance_url.path.rstrip('/') + request_url.path.removeprefix(previous_base_path),
             request_url.query,
             request_url.fragment,
         ))
@@ -423,12 +425,6 @@ class Salesforce():
             raise SymonException(partial_message, 'salesforce.SalesforceApiError') 
 
     # pylint: disable=too-many-arguments
-    @backoff.on_exception(backoff.expo,
-                          (requests.exceptions.ConnectionError,
-                           requests.exceptions.Timeout),
-                          max_tries=10,
-                          factor=2,
-                          on_backoff=log_backoff_attempt)
     def _make_request(self,
                       http_method,
                       url,
@@ -438,14 +434,49 @@ class Salesforce():
                       params=None,
                       log_body=True,
                       invalid_session_retried=False):
-        request_timeout = 5 * 60  # 5 minute request timeout
+        previous_base_url = self.instance_url
         if self._validate_broker_token_if_due():
             refreshed_headers = self._with_refreshed_auth_header(headers)
             if headers is not None:
                 headers.update(refreshed_headers)
             headers = refreshed_headers
-            url = self._with_current_instance_url(url)
+            url = self._with_current_instance_url(url, previous_base_url)
 
+        resp = self._send_request(http_method, url, headers, body, stream, params, log_body)
+        try:
+            resp.raise_for_status()
+        except RequestException as ex:
+            if (not invalid_session_retried
+                    and self._is_invalid_session_error(ex)):
+                previous_base_url = self.instance_url
+                self._refresh_auth(reason='invalid_session')
+                refreshed_headers = self._with_refreshed_auth_header(headers)
+                if headers is not None:
+                    headers.update(refreshed_headers)
+                return self._make_request(
+                    http_method,
+                    self._with_current_instance_url(url, previous_base_url),
+                    headers=refreshed_headers,
+                    body=body,
+                    stream=stream,
+                    params=params,
+                    log_body=log_body,
+                    invalid_session_retried=True)
+            raise ex
+        if resp.headers.get('Sforce-Limit-Info') is not None:
+            self.rest_requests_attempted += 1
+            self.check_rest_quota_usage(resp.headers)
+        return resp
+
+    # Retry the resolved URL and headers together, not the pre-refresh request.
+    @backoff.on_exception(backoff.expo,
+                          (requests.exceptions.ConnectionError,
+                           requests.exceptions.Timeout),
+                          max_tries=10,
+                          factor=2,
+                          on_backoff=log_backoff_attempt)
+    def _send_request(self, http_method, url, headers, body, stream, params, log_body):
+        request_timeout = 5 * 60  # 5 minute request timeout
         try:
             if http_method == "GET":
                 LOGGER.info("Making %s request to %s with params: %s",
@@ -476,28 +507,6 @@ class Salesforce():
                 'Took longer than %s seconds to hear from the server', request_timeout)
             raise timeout_err
 
-        try:
-            resp.raise_for_status()
-        except RequestException as ex:
-            if (not invalid_session_retried
-                    and self._is_invalid_session_error(ex)):
-                self._refresh_auth(reason='invalid_session')
-                refreshed_headers = self._with_refreshed_auth_header(headers)
-                if headers is not None:
-                    headers.update(refreshed_headers)
-                return self._make_request(
-                    http_method,
-                    self._with_current_instance_url(url),
-                    headers=refreshed_headers,
-                    body=body,
-                    stream=stream,
-                    params=params,
-                    log_body=log_body,
-                    invalid_session_retried=True)
-            raise ex
-        if resp.headers.get('Sforce-Limit-Info') is not None:
-            self.rest_requests_attempted += 1
-            self.check_rest_quota_usage(resp.headers)
         return resp
 
     def login(self):
